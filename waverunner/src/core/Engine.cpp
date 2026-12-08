@@ -619,9 +619,16 @@ void Engine::processBlock(float* L, float* R, int N) {
             } else if (F.type == FilterType::Comb) {
                 // Comb: a delay one period of the cutoff long, fed back by Resonance through a gentle
                 // low-pass (so its harmonics fade from the top), mixed with its input. Key track at 100%
-                // makes it follow the note: plucked, metallic, hollow.
-                const double D = std::min(double(kComb - 2), std::max(2.0, sr / cutoff)), g = res * 0.97, out = 0.5 * (1 - 0.8 * g);
-                const double drive = 1 + F.drive * 8;
+                // makes it follow the note: plucked, metallic, hollow. Near 100% the feedback climbs
+                // to 0.995, so it rings like a string; below about 70% it's as it was.
+                // The low-pass delays the loop a little (0.8 of a sample in the bass, less up high):
+                // the delay is that much shorter, so the comb's pitch is the cutoff's at every note.
+                // It resonates at 0 Hz too, which noise turns into rumble: a DC blocker (about 25 Hz)
+                // takes that out of what it plays.
+                const double rc = std::min(1.0, std::max(0.0, F.res + mRes)), g = rc * 0.97 + 0.025 * rc * rc * rc * rc;
+                const double wc = 2 * kPi * cutoff / sr, lag = std::atan2(0.45 * std::sin(wc), 1 - 0.45 * std::cos(wc)) / wc;
+                const double D = std::min(double(kComb - 2), std::max(2.0, sr / cutoff - lag)), out = 0.5 * (1 - 0.8 * g);
+                const double drive = 1 + F.drive * 8, dcR = 1 - 2 * kPi * 25 / sr;
                 const int w0 = v.combW;
                 for (int ch = 0; ch < 2; ++ch) {
                     double* buf = ch ? br : bl;
@@ -636,7 +643,10 @@ void Engine::processBlock(float* L, float* R, int N) {
                         st[j] += 0.55 * (d - st[j]);
                         const double y = x + g * st[j];
                         line[w] = y;
-                        buf[i] = out * (y + st[j]);
+                        const double o = out * (y + st[j]);
+                        st[j + 2] = o - st[j + 1] + dcR * st[j + 2];   // the DC blocker: last input, last output
+                        st[j + 1] = o;
+                        buf[i] = st[j + 2];
                         w = w + 1 == kComb ? 0 : w + 1;
                     }
                 }
