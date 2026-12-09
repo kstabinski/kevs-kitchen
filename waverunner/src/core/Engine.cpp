@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 namespace wr {
 
@@ -158,6 +159,20 @@ double Engine::plainWave(int k, double ph) const {
     return std::max(-1.0, std::min(1.0, tableAt(k, ph) * tableGain(k)));
 }
 
+// Noise as a Warp source, drawn as a wave (the displays and the wave LFOs): random steps joined
+// by lines, the same every cycle, more of them the brighter Color is. The same in the website's preview.
+static double noiseCycle(double ph, double color) {
+    const int n = int(std::lround(8 + 248 * color * color));
+    const double x = (ph - std::floor(ph)) * n;
+    const int i = int(x);
+    auto at = [n](int j) {
+        uint32_t h = uint32_t(j % n) * 2654435761u;
+        h ^= h >> 15; h *= 0x2c1b3c6du; h ^= h >> 12; h *= 0x297a2d39u; h ^= h >> 15;
+        return double(h) / 2147483647.5 - 1;
+    };
+    return at(i) + (x - i) * (at(i + 1) - at(i));
+}
+
 double Engine::waveValue(int k, double ph) const {
     if (!tables_[k]) return 0;
     const OscParams& o = p_.osc[size_t(k)];
@@ -168,7 +183,8 @@ double Engine::waveValue(int k, double ph) const {
     if (wm == Warp::FM || wm == Warp::Ring || wm == Warp::AM) {
         const double at = shapeAt();
         const double nph = ph - (k >= 3 ? at : 0), semis = o.oct * 12 + o.semi + o.fine / 100;   // where in the note's cycle
-        if (o.warpSrc == 6) mod = std::sin(2 * kPi * nph * std::pow(2.0, (p_.sub.oct * 12 - semis) / 12));
+        if (o.warpSrc == 7) mod = noiseCycle(nph, p_.noise.color);
+        else if (o.warpSrc == 6) mod = std::sin(2 * kPi * nph * std::pow(2.0, (p_.sub.oct * 12 - semis) / 12));
         else {
             const OscParams& s = p_.osc[size_t(o.warpSrc)];
             const double r = std::pow(2.0, (s.oct * 12 + s.semi + s.fine / 100 - semis) / 12);
@@ -400,14 +416,24 @@ void Engine::processBlock(float* L, float* R, int N) {
 
         // Warp: an oscillator used for FM, ring or AM (even one switched off) runs as a modulator:
         // its wave at full level and its own pitch (no unison or analog), from the start of the note.
+        // The sub and the noise can be modulators too, whatever their levels.
         int needMod = 0;
         for (int k = 0; k < 6; ++k) {
             const OscParams& o = p.osc[k];
             if (o.on && o.level > 0 && o.warpAmt > 0 && (o.warp == Warp::FM || o.warp == Warp::Ring || o.warp == Warp::AM)) needMod |= 1 << o.warpSrc;
         }
-        for (int s = 0; s < 7; ++s) {
+        for (int s = 0; s < 8; ++s) {
             if (!(needMod & (1 << s))) continue;
             double* mb = modBuf_[size_t(s)].data();
+            if (s == 7) {
+                // The noise: its own (mono) white noise through the Color low-pass, about as loud
+                // as a wave, whatever the Color.
+                const double gm = std::sqrt((2 - nzA) / nzA) * 0.87;
+                double y = v.mph[7];
+                for (int i = 0; i < N; ++i) { y += nzA * (rnd() * 2 - 1 - y); mb[i] = std::max(-1.0, std::min(1.0, y * gm)); }
+                v.mph[7] = y;
+                continue;
+            }
             if (s == 6) {
                 const double inc = 440 * std::pow(2.0, (baseSemi + p.sub.oct * 12) / 12) / sr;
                 double ph = v.mph[6];
@@ -593,9 +619,16 @@ void Engine::processBlock(float* L, float* R, int N) {
             } else if (F.type == FilterType::Comb) {
                 // Comb: a delay one period of the cutoff long, fed back by Resonance through a gentle
                 // low-pass (so its harmonics fade from the top), mixed with its input. Key track at 100%
-                // makes it follow the note: plucked, metallic, hollow.
-                const double D = std::min(double(kComb - 2), std::max(2.0, sr / cutoff)), g = res * 0.97, out = 0.5 * (1 - 0.8 * g);
-                const double drive = 1 + F.drive * 8;
+                // makes it follow the note: plucked, metallic, hollow. Near 100% the feedback climbs
+                // to 0.995, so it rings like a string; below about 70% it's as it was.
+                // The low-pass delays the loop a little (0.8 of a sample in the bass, less up high):
+                // the delay is that much shorter, so the comb's pitch is the cutoff's at every note.
+                // It resonates at 0 Hz too, which noise turns into rumble: a DC blocker (about 25 Hz)
+                // takes that out of what it plays.
+                const double rc = std::min(1.0, std::max(0.0, F.res + mRes)), g = rc * 0.97 + 0.025 * rc * rc * rc * rc;
+                const double wc = 2 * kPi * cutoff / sr, lag = std::atan2(0.45 * std::sin(wc), 1 - 0.45 * std::cos(wc)) / wc;
+                const double D = std::min(double(kComb - 2), std::max(2.0, sr / cutoff - lag)), out = 0.5 * (1 - 0.8 * g);
+                const double drive = 1 + F.drive * 8, dcR = 1 - 2 * kPi * 25 / sr;
                 const int w0 = v.combW;
                 for (int ch = 0; ch < 2; ++ch) {
                     double* buf = ch ? br : bl;
@@ -610,7 +643,10 @@ void Engine::processBlock(float* L, float* R, int N) {
                         st[j] += 0.55 * (d - st[j]);
                         const double y = x + g * st[j];
                         line[w] = y;
-                        buf[i] = out * (y + st[j]);
+                        const double o = out * (y + st[j]);
+                        st[j + 2] = o - st[j + 1] + dcR * st[j + 2];   // the DC blocker: last input, last output
+                        st[j + 1] = o;
+                        buf[i] = st[j + 2];
                         w = w + 1 == kComb ? 0 : w + 1;
                     }
                 }
